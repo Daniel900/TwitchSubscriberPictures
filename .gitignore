@@ -8,3 +8,6 @@ artifacts/
 *.nupkg
 *.snupkg
 *.log
+
+# Runtime files written by the testing scripts
+testing/*.pid

@@ -24,11 +24,11 @@ public sealed class TwitchEventSubService : IAsyncDisposable
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
 
     private CancellationTokenSource _stopCts = new();
-    private bool _reconnectLoopRunning;
-    private bool _started;
+    private int _reconnectLoopRunning;
+    private volatile bool _started;
     private string _clientId = string.Empty;
     private string _clientSecret = string.Empty;
-    private string _accessToken = string.Empty;
+    private volatile string _accessToken = string.Empty;
     private string _broadcasterId = string.Empty;
 
     public TwitchEventSubService(
@@ -60,6 +60,12 @@ public sealed class TwitchEventSubService : IAsyncDisposable
 
     public event Func<string, Task>? ConnectionError;
 
+    /// <summary>
+    /// Raised with <c>true</c> once a WebSocket session is established (and its
+    /// subscriptions registered) and with <c>false</c> when the session drops.
+    /// </summary>
+    public event Func<bool, Task>? LiveStatusChanged;
+
     public string? SessionId => _client.SessionId;
 
     public async Task StartAsync(
@@ -78,12 +84,36 @@ public sealed class TwitchEventSubService : IAsyncDisposable
         _clientSecret = clientSecret;
         _accessToken = accessToken;
         _broadcasterId = broadcasterId;
+        _stopCts.Dispose();
         _stopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _started = true;
 
         _logger.Log(AppLogLevel.Info, "Connecting to Twitch EventSub WebSocket.");
 
-        await ConnectWithRetryAsync().ConfigureAwait(false);
+        try
+        {
+            await ConnectWithRetryAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // Leave the service restartable: a failed start must not make a later
+            // StartAsync call return early without connecting.
+            _started = false;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Replaces the access token used to (re-)register EventSub subscriptions,
+    /// for example after the token was refreshed. A new WebSocket session after
+    /// a dropped connection must register its subscriptions with a valid token.
+    /// </summary>
+    public void UpdateAccessToken(string accessToken)
+    {
+        if (!string.IsNullOrWhiteSpace(accessToken))
+        {
+            _accessToken = accessToken;
+        }
     }
 
     private async Task ConnectWithRetryAsync()
@@ -185,16 +215,16 @@ public sealed class TwitchEventSubService : IAsyncDisposable
         _stopCts.Dispose();
     }
 
-    private Task OnWebsocketConnected(object? sender, WebsocketConnectedArgs e)
+    private async Task OnWebsocketConnected(object? sender, WebsocketConnectedArgs e)
     {
         _logger.Log(AppLogLevel.Info, $"EventSub WebSocket connected ({_client.SessionId}).");
 
-        if (e.IsRequestedReconnect)
+        if (!e.IsRequestedReconnect)
         {
-            return Task.CompletedTask;
+            await RegisterSubscriptionsAsync().ConfigureAwait(false);
         }
 
-        return RegisterSubscriptionsAsync();
+        await RaiseLiveStatusChangedAsync(true).ConfigureAwait(false);
     }
 
     private async Task RegisterSubscriptionsAsync()
@@ -210,16 +240,10 @@ public sealed class TwitchEventSubService : IAsyncDisposable
             ["broadcaster_user_id"] = _broadcasterId
         };
 
-        var messageCondition = new Dictionary<string, string>
-        {
-            ["broadcaster_user_id"] = _broadcasterId,
-            ["user_id"] = _broadcasterId
-        };
-
         await TryCreateSubscriptionAsync(api, "channel.subscribe", "1", broadcasterCondition);
         await TryCreateSubscriptionAsync(api, "channel.subscription.end", "1", broadcasterCondition);
         await TryCreateSubscriptionAsync(api, "channel.subscription.gift", "1", broadcasterCondition);
-        await TryCreateSubscriptionAsync(api, "channel.subscription.message", "1", messageCondition);
+        await TryCreateSubscriptionAsync(api, "channel.subscription.message", "1", broadcasterCondition);
     }
 
     private async Task TryCreateSubscriptionAsync(
@@ -245,11 +269,41 @@ public sealed class TwitchEventSubService : IAsyncDisposable
         }
     }
 
-    private Task OnWebsocketDisconnected(object? sender, WebsocketDisconnectedArgs e)
+    private async Task OnWebsocketDisconnected(object? sender, WebsocketDisconnectedArgs e)
     {
+        if (!_started)
+        {
+            // Raised by our own StopAsync; nothing to recover.
+            return;
+        }
+
         _logger.Log(AppLogLevel.Warning, "EventSub WebSocket disconnected.");
+        await RaiseLiveStatusChangedAsync(false).ConfigureAwait(false);
         StartReconnectLoop();
-        return Task.CompletedTask;
+    }
+
+    private async Task RaiseLiveStatusChangedAsync(bool isLive)
+    {
+        var handler = LiveStatusChanged;
+        if (handler is null)
+        {
+            return;
+        }
+
+        foreach (var invocation in handler.GetInvocationList())
+        {
+            if (invocation is Func<bool, Task> asyncInvocation)
+            {
+                try
+                {
+                    await asyncInvocation(isLive).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Log(AppLogLevel.Error, $"EventSub status handler failed: {ex.Message}");
+                }
+            }
+        }
     }
 
     private Task OnWebsocketReconnected(object? sender, WebsocketReconnectedArgs e)
@@ -374,12 +428,13 @@ public sealed class TwitchEventSubService : IAsyncDisposable
 
     private void StartReconnectLoop()
     {
-        if (_reconnectLoopRunning)
+        // Twitch can report one drop twice (session_disconnect and the keepalive
+        // check), so only one reconnect loop may run at a time.
+        if (Interlocked.CompareExchange(ref _reconnectLoopRunning, 1, 0) != 0)
         {
             return;
         }
 
-        _reconnectLoopRunning = true;
         _ = Task.Run(ReconnectLoopAsync);
     }
 
@@ -387,9 +442,24 @@ public sealed class TwitchEventSubService : IAsyncDisposable
     // bounded exponential backoff and keep the loop alive until StopAsync cancels it.
     private async Task ReconnectLoopAsync()
     {
-        var attempt = 0;
+        try
+        {
+            await ReconnectUntilConnectedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Reset on every exit path, including success; otherwise the next
+            // disconnect would never start a new reconnect loop.
+            Interlocked.Exchange(ref _reconnectLoopRunning, 0);
+        }
+    }
 
-        while (!_stopCts.IsCancellationRequested && _started)
+    private async Task ReconnectUntilConnectedAsync()
+    {
+        var attempt = 0;
+        var stopToken = _stopCts.Token;
+
+        while (!stopToken.IsCancellationRequested && _started)
         {
             attempt++;
             var delaySeconds = Math.Min(30, Math.Pow(2, Math.Min(attempt, 5)));
@@ -411,14 +481,12 @@ public sealed class TwitchEventSubService : IAsyncDisposable
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), _stopCts.Token).ConfigureAwait(false);
+                await _delay(TimeSpan.FromSeconds(delaySeconds), stopToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
         }
-
-        _reconnectLoopRunning = false;
     }
 }

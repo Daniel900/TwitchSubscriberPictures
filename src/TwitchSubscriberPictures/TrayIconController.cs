@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using Hardcodet.Wpf.TaskbarNotification;
@@ -103,8 +104,25 @@ public sealed class TrayIconController : IDisposable
         };
 
         graphics.DrawString(glyph, font, textBrush, new RectangleF(1, 1, 14, 14), format);
-        return Icon.FromHandle(bitmap.GetHicon());
+
+        // Icon.FromHandle does not take ownership of the HICON, so disposing that
+        // Icon would leak a GDI handle on every status change. Clone it into an
+        // Icon that owns its own copy and destroy the temporary handle right away.
+        var hIcon = bitmap.GetHicon();
+        try
+        {
+            using var borrowed = Icon.FromHandle(hIcon);
+            return (Icon)borrowed.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 
     private ContextMenu BuildContextMenu()
     {
