@@ -45,6 +45,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _pollCts;
     private int _pollLoopIntervalMinutes;
     private CancellationTokenSource? _authCts;
+
+    // Cancelled on shutdown and when a new authorization makes the retry obsolete.
+    private readonly CancellationTokenSource _startupRetryCts = new();
     private DateTimeOffset _lastTokenValidationUtc = DateTimeOffset.MinValue;
     private bool _skipTokenValidation;
 
@@ -192,7 +195,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        await TryStartWithStoredTokenAsync();
+        await StartWithStoredTokenAsync();
     }
 
     public async Task InitializeMockAsync(
@@ -213,6 +216,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public async Task ShutdownAsync()
     {
         _isDisposed = true;
+        _startupRetryCts.Cancel();
         _authCts?.Cancel();
 
         if (_pollCts is not null)
@@ -242,76 +246,127 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         await ShutdownAsync().ConfigureAwait(false);
     }
 
-    private async Task TryStartWithStoredTokenAsync()
+    /// <summary>
+    /// Connects with the stored token. If Twitch cannot be reached (for example
+    /// because the PC started before its network), keeps trying until it can.
+    /// </summary>
+    private async Task StartWithStoredTokenAsync()
+    {
+        var cancellationToken = _startupRetryCts.Token;
+        var delay = TimeSpan.FromSeconds(5);
+
+        try
+        {
+            while (!await TryStartWithStoredTokenAsync(cancellationToken))
+            {
+                _logSink.Log(AppLogLevel.Info, $"Trying to connect again in {delay.TotalSeconds:0} s.");
+                await Task.Delay(delay, cancellationToken);
+                delay = TimeSpan.FromSeconds(Math.Min(60, delay.TotalSeconds * 2));
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Shutting down, or connected through a new authorization.
+        }
+    }
+
+    /// <returns>False if Twitch could not be reached and a later attempt may succeed.</returns>
+    private async Task<bool> TryStartWithStoredTokenAsync(CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(TwitchClientId))
         {
             SetStatus(TwitchConnectionStatus.TokenInvalid, "Token invalid");
             _logSink.Log(AppLogLevel.Warning, "Twitch Client ID is missing. Enter it and click Connect Twitch.");
-            return;
+            return true;
         }
 
         try
         {
-            var validation = await _subscriberClient.ValidateTokenAsync(
-                TwitchClientId,
-                string.Empty,
-                _activeToken!.AccessToken);
-
-            if (validation is null || _activeToken.IsExpired())
+            if (await PrepareStoredTokenAsync(cancellationToken))
             {
-                if (!string.IsNullOrWhiteSpace(_activeToken.RefreshToken))
-                {
-                    _logSink.Log(AppLogLevel.Info, "Stored Twitch token is invalid or expired. Attempting refresh.");
-                    var refreshed = await _deviceCodeClient.RefreshTokenAsync(
-                        TwitchClientId,
-                        _activeToken.RefreshToken);
-
-                    if (refreshed is not null)
-                    {
-                        _activeToken = refreshed;
-                        await SaveTokenAsync(refreshed);
-                    }
-                }
+                await StartConnectedAsync();
             }
-
-            if (_activeToken.IsExpired() ||
-                await _subscriberClient.ValidateTokenAsync(TwitchClientId, string.Empty, _activeToken.AccessToken) is null)
+            else if (Volatile.Read(ref _authCts) is null)
             {
+                // Do not replace an authorization the user already started.
                 await StartAuthorizationAsync();
-                return;
             }
 
-            _broadcasterId = await _subscriberClient.GetBroadcasterIdFromTokenAsync(
-                TwitchClientId,
-                string.Empty,
-                _activeToken.AccessToken);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (NetworkFailure.IsTransient(ex))
+        {
+            _logSink.Log(
+                AppLogLevel.Error,
+                $"Could not connect to Twitch on startup: {NetworkFailure.Describe(ex)}");
 
-            if (string.IsNullOrWhiteSpace(_broadcasterId))
+            if (Volatile.Read(ref _authCts) is null)
             {
-                _logSink.Log(AppLogLevel.Error, "The Twitch token is valid but did not include a broadcaster user ID.");
-                SetStatus(TwitchConnectionStatus.TokenInvalid, "Token invalid");
-                return;
+                SetStatus(TwitchConnectionStatus.Disconnected, "No connection to Twitch - retrying");
             }
 
-            _lastTokenValidationUtc = DateTimeOffset.UtcNow;
-            await StartConnectedAsync();
+            return false;
         }
         catch (Exception ex)
         {
-            if (NetworkFailure.IsTransient(ex))
-            {
-                _logSink.Log(
-                    AppLogLevel.Error,
-                    $"Could not connect to Twitch on startup: {NetworkFailure.Describe(ex)}");
-                SetStatus(TwitchConnectionStatus.Disconnected, "No connection to Twitch");
-                return;
-            }
-
             _logSink.Log(
                 AppLogLevel.Error,
                 $"Could not start with stored Twitch token: {NetworkFailure.Describe(ex)}");
             SetStatus(TwitchConnectionStatus.TokenInvalid, "Token invalid");
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Validates the stored token, refreshes it if needed and reads the broadcaster ID.
+    /// </summary>
+    /// <returns>False if the token is unusable and a new authorization is needed.</returns>
+    private async Task<bool> PrepareStoredTokenAsync(CancellationToken cancellationToken)
+    {
+        // A new authorization replaces the token under the same gate and cancels
+        // this attempt, so an old token can never overwrite the new one.
+        await _syncGate.WaitAsync(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var token = _activeToken!;
+            var validation = token.IsExpired()
+                ? null
+                : await _subscriberClient.ValidateTokenAsync(TwitchClientId, string.Empty, token.AccessToken);
+
+            if (validation is null)
+            {
+                _logSink.Log(AppLogLevel.Info, "Stored Twitch token is invalid or expired. Attempting refresh.");
+                var refreshed = await _deviceCodeClient.RefreshTokenAsync(TwitchClientId, token.RefreshToken);
+                if (refreshed is null)
+                {
+                    return false;
+                }
+
+                _activeToken = refreshed;
+                await SaveTokenAsync(refreshed);
+                validation = await _subscriberClient.ValidateTokenAsync(
+                    TwitchClientId,
+                    string.Empty,
+                    refreshed.AccessToken);
+            }
+
+            if (string.IsNullOrWhiteSpace(validation?.UserId))
+            {
+                return false;
+            }
+
+            _broadcasterId = validation.UserId;
+            _lastTokenValidationUtc = DateTimeOffset.UtcNow;
+            return true;
+        }
+        finally
+        {
+            _syncGate.Release();
         }
     }
 
@@ -375,6 +430,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 _broadcasterId = broadcasterId;
                 _lastTokenValidationUtc = DateTimeOffset.UtcNow;
                 _tokenRejected = false;
+                _startupRetryCts.Cancel();
                 await SaveTokenAsync(token);
             }
             finally
