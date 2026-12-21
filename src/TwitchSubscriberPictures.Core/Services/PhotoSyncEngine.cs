@@ -61,7 +61,8 @@ public sealed class PhotoSyncEngine
         var errors = new List<string>();
         var activeFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (!Directory.Exists(allPhotosPath))
+        var allPhotosAvailable = Directory.Exists(allPhotosPath);
+        if (!allPhotosAvailable)
         {
             _logger.Log(AppLogLevel.Warning, $"AllPhotos folder does not exist: {allPhotosPath}");
         }
@@ -96,7 +97,7 @@ public sealed class PhotoSyncEngine
 
                 activeFileNames.Add(Path.GetFileNameWithoutExtension(source));
                 var destination = Path.Combine(activePhotosPath, Path.GetFileName(source));
-                File.Copy(source, destination, overwrite: true);
+                CopyPhoto(source, destination);
                 statuses.Add(new SubscriberPhotoStatus(
                     subscriber.UserLogin,
                     subscriber.UserName,
@@ -107,6 +108,11 @@ public sealed class PhotoSyncEngine
                 var message = $"Could not sync photo for {subscriber.UserLogin}: {ex.Message}";
                 _logger.Log(AppLogLevel.Error, message);
                 errors.Add(message);
+
+                // The subscriber is still active, so a failed lookup or copy must
+                // not make the cleanup remove the photo that is already there.
+                activeFileNames.Add(subscriber.UserLogin);
+                activeFileNames.Add(subscriber.UserName);
                 statuses.Add(new SubscriberPhotoStatus(
                     subscriber.UserLogin,
                     subscriber.UserName,
@@ -114,8 +120,27 @@ public sealed class PhotoSyncEngine
             }
         }
 
-        RemoveStaleActivePhotos(activePhotosPath, activeFileNames, errors);
+        // With AllPhotos unreachable (for example a disconnected drive) every photo
+        // looks missing. Keep the current ActivePhotos instead of emptying it.
+        if (allPhotosAvailable)
+        {
+            RemoveStaleActivePhotos(activePhotosPath, activeFileNames, errors);
+        }
+
         return new ReconciliationResult(statuses, errors);
+    }
+
+    // File.Copy also copies attributes. A hidden copy would be skipped by the
+    // cleanup forever and a read-only one could not be replaced or deleted.
+    private static void CopyPhoto(string source, string destination)
+    {
+        if (File.Exists(destination))
+        {
+            File.SetAttributes(destination, FileAttributes.Normal);
+        }
+
+        File.Copy(source, destination, overwrite: true);
+        File.SetAttributes(destination, FileAttributes.Normal);
     }
 
     private string? FindSourcePhoto(string allPhotosPath, string login, string displayName)

@@ -193,6 +193,54 @@ public sealed class PhotoSyncEngineTests
         Assert.True(File.Exists(hidden));
     }
 
+    [Fact]
+    public async Task ReconcileAsync_AllPhotosUnavailable_KeepsActivePhotos()
+    {
+        using var temp = new TempDirectory();
+        var active = Path.Combine(temp.Path, "ActivePhotos");
+        Directory.CreateDirectory(active);
+        var photo = Path.Combine(active, "alice.png");
+        await File.WriteAllBytesAsync(photo, new byte[] { 1 });
+
+        var engine = new PhotoSyncEngine(new ListAppLogger());
+        await engine.ReconcileAsync(
+            new[] { new ActiveSubscriber("1", "alice", "Alice", "1000", false) },
+            Path.Combine(temp.Path, "disconnected-drive"),
+            active);
+
+        Assert.True(File.Exists(photo));
+    }
+
+    [Fact]
+    public async Task ReconcileAsync_ReadOnlyHiddenMaster_CanBeReplacedAndRemoved()
+    {
+        using var temp = new TempDirectory();
+        var all = Path.Combine(temp.Path, "AllPhotos");
+        var active = Path.Combine(temp.Path, "ActivePhotos");
+        Directory.CreateDirectory(all);
+        var source = Path.Combine(all, "alice.png");
+        await File.WriteAllBytesAsync(source, new byte[] { 1 });
+        File.SetAttributes(source, FileAttributes.ReadOnly | FileAttributes.Hidden);
+
+        try
+        {
+            var engine = new PhotoSyncEngine(new ListAppLogger());
+            var alice = new[] { new ActiveSubscriber("1", "alice", "Alice", "1000", false) };
+
+            Assert.Empty((await engine.ReconcileAsync(alice, all, active)).Errors);
+            var copy = Path.Combine(active, "alice.png");
+            Assert.False(File.GetAttributes(copy).HasFlag(FileAttributes.ReadOnly));
+
+            Assert.Empty((await engine.ReconcileAsync(alice, all, active)).Errors);
+            Assert.Empty((await engine.ReconcileAsync(Array.Empty<ActiveSubscriber>(), all, active)).Errors);
+            Assert.False(File.Exists(copy));
+        }
+        finally
+        {
+            File.SetAttributes(source, FileAttributes.Normal);
+        }
+    }
+
     private sealed class TempDirectory : IDisposable
     {
         public TempDirectory()

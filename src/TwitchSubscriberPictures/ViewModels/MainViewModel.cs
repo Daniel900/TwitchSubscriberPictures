@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -8,6 +9,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
+using TwitchLib.Api.Core.Exceptions;
 using TwitchSubscriberPictures.Core.Abstractions;
 using TwitchSubscriberPictures.Core.Models;
 using TwitchSubscriberPictures.Core.Services;
@@ -33,7 +35,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly SemaphoreSlim _syncGate = new(1, 1);
 
     // Twitch requires apps to validate their token at least once an hour.
-    private static readonly TimeSpan TokenValidationInterval = TimeSpan.FromMinutes(55);
+    private static readonly TimeSpan TokenValidationInterval = TimeSpan.FromMinutes(50);
 
     private AppSettings _settings = new();
     private TwitchToken? _activeToken;
@@ -45,6 +47,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _authCts;
     private DateTimeOffset _lastTokenValidationUtc = DateTimeOffset.MinValue;
     private bool _skipTokenValidation;
+
+    // Set when Twitch rejected the token for good; cleared by a new authorization.
+    private volatile bool _tokenRejected;
+
+    // False until Helix returned the full list once. Applying an EventSub change to
+    // the initial empty list would remove everyone else's photo from ActivePhotos.
+    private bool _subscriberListLoaded;
+    private readonly ConcurrentQueue<Action> _pendingChanges = new();
+    private readonly SemaphoreSlim _eventSubGate = new(1, 1);
     private volatile bool _eventSubStartFailed;
     private Uri? _eventSubWebSocketUri;
     private bool _registerEventSubSubscriptions;
@@ -201,6 +212,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public async Task ShutdownAsync()
     {
+        _isDisposed = true;
         _authCts?.Cancel();
 
         if (_pollCts is not null)
@@ -258,7 +270,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     if (refreshed is not null)
                     {
                         _activeToken = refreshed;
-                        await _tokenStore.SaveAsync(_activeToken);
+                        await SaveTokenAsync(refreshed);
                     }
                 }
             }
@@ -329,11 +341,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             SetStatus(TwitchConnectionStatus.TokenInvalid, "Waiting for Twitch authorization...");
             var token = await _deviceCodeAuthService.StartAsync(TwitchClientId, authCts.Token);
 
+            // Save first: the device code is spent, so a failed validation request
+            // must not lose the token.
+            authCts.Token.ThrowIfCancellationRequested();
+            await SaveTokenAsync(token);
+
             var broadcasterId = await _subscriberClient.GetBroadcasterIdFromTokenAsync(
                 TwitchClientId,
                 string.Empty,
                 token.AccessToken,
                 authCts.Token);
+            authCts.Token.ThrowIfCancellationRequested();
 
             if (string.IsNullOrWhiteSpace(broadcasterId))
             {
@@ -342,10 +360,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
-            _activeToken = token;
-            _broadcasterId = broadcasterId;
-            _lastTokenValidationUtc = DateTimeOffset.UtcNow;
-            await _tokenStore.SaveAsync(token);
+            // A sync that is still running may refresh the previous token; wait for
+            // it so that it cannot overwrite the new one.
+            await _syncGate.WaitAsync(authCts.Token);
+            try
+            {
+                if (!string.Equals(_broadcasterId, broadcasterId, StringComparison.Ordinal))
+                {
+                    _activeSubscribers = new List<ActiveSubscriber>();
+                    _subscriberListLoaded = false;
+                }
+
+                _activeToken = token;
+                _broadcasterId = broadcasterId;
+                _lastTokenValidationUtc = DateTimeOffset.UtcNow;
+                _tokenRejected = false;
+                await SaveTokenAsync(token);
+            }
+            finally
+            {
+                _syncGate.Release();
+            }
 
             await StartConnectedAsync();
         }
@@ -371,6 +406,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private async Task SaveTokenAsync(TwitchToken token)
+    {
+        try
+        {
+            await _tokenStore.SaveAsync(token);
+        }
+        catch (Exception ex)
+        {
+            // The token still works for this session.
+            _logSink.Log(AppLogLevel.Error, $"Could not save the Twitch token: {ex.Message}");
+        }
+    }
+
     private async Task StartConnectedAsync()
     {
         if (_activeToken is null)
@@ -386,39 +434,63 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task StartEventSubAsync()
     {
-        if (_eventSubService is not null)
+        // Called from the UI and from the poll loop; two overlapping starts would
+        // leave a second, orphaned connection behind.
+        await _eventSubGate.WaitAsync();
+        try
         {
-            await _eventSubService.DisposeAsync();
+            await StartEventSubCoreAsync();
+        }
+        finally
+        {
+            _eventSubGate.Release();
+        }
+    }
+
+    private async Task StartEventSubCoreAsync()
+    {
+        if (_eventSubService is { } previous)
+        {
             _eventSubService = null;
+            previous.LiveStatusChanged -= OnEventSubLiveStatusChanged;
+            previous.ConnectionError -= OnEventSubConnectionError;
+            await previous.DisposeAsync();
         }
 
-        if (_activeToken is null || string.IsNullOrWhiteSpace(_broadcasterId))
+        _eventSubStartFailed = false;
+        if (_isDisposed || _tokenRejected || _activeToken is null || string.IsNullOrWhiteSpace(_broadcasterId))
         {
             return;
         }
 
-        _eventSubService = new TwitchEventSubService(
+        var service = new TwitchEventSubService(
             _apiFactory,
             _logSink,
             webSocketUri: _eventSubWebSocketUri,
-            registerSubscriptions: _registerEventSubSubscriptions);
-        _eventSubService.SubscriberListChanged += OnSubscriberListChanged;
-        _eventSubService.ConnectionError += OnEventSubConnectionError;
-        _eventSubService.LiveStatusChanged += OnEventSubLiveStatusChanged;
+            registerSubscriptions: _registerEventSubSubscriptions,
+            accessTokenProvider: GetEventSubAccessTokenAsync);
+        service.SubscriberListChanged += OnSubscriberListChanged;
+        service.ConnectionError += OnEventSubConnectionError;
+        service.LiveStatusChanged += OnEventSubLiveStatusChanged;
+        _eventSubService = service;
 
         try
         {
-            await _eventSubService.StartAsync(
+            // "EventSub live" is set by LiveStatusChanged, once the subscriptions
+            // are registered and not merely when the socket is open.
+            await service.StartAsync(
                 TwitchClientId,
                 string.Empty,
                 _activeToken.AccessToken,
                 _broadcasterId);
-
-            _eventSubStartFailed = false;
-            SetStatus(TwitchConnectionStatus.EventSubLive, "Connected — EventSub live");
         }
         catch (Exception ex)
         {
+            if (_isDisposed || _tokenRejected)
+            {
+                return;
+            }
+
             _eventSubStartFailed = true;
             SetStatus(TwitchConnectionStatus.Connected, "Connected");
             _logSink.Log(
@@ -428,9 +500,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private async Task<string?> GetEventSubAccessTokenAsync()
+    {
+        await _syncGate.WaitAsync();
+        try
+        {
+            return await EnsureValidTokenAsync(force: true) ? _activeToken?.AccessToken : null;
+        }
+        finally
+        {
+            _syncGate.Release();
+        }
+    }
+
     private Task OnEventSubConnectionError(string message)
     {
-        if (ConnectionState != TwitchConnectionStatus.TokenInvalid)
+        if (!_tokenRejected && ConnectionState != TwitchConnectionStatus.TokenInvalid)
         {
             SetStatus(TwitchConnectionStatus.Connected, "Connected - EventSub unavailable");
         }
@@ -440,7 +525,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private Task OnEventSubLiveStatusChanged(bool isLive)
     {
-        if (ConnectionState == TwitchConnectionStatus.TokenInvalid)
+        if (_tokenRejected || ConnectionState == TwitchConnectionStatus.TokenInvalid)
         {
             return Task.CompletedTask;
         }
@@ -520,14 +605,32 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var interval = TimeSpan.FromMinutes(_pollLoopIntervalMinutes);
         _ = Task.Run(async () =>
         {
-            using var timer = new PeriodicTimer(interval);
+            // Tick at least once per validation interval, so that the hourly token
+            // check also happens when a longer polling interval is configured.
+            using var timer = new PeriodicTimer(
+                interval < TokenValidationInterval ? interval : TokenValidationInterval);
+            var nextReconciliation = DateTimeOffset.UtcNow + interval;
 
             try
             {
                 while (await timer.WaitForNextTickAsync(token))
                 {
-                    _logSink.Log(AppLogLevel.Info, "Scheduled reconciliation started.");
-                    await RunReconciliationAsync();
+                    if (_tokenRejected)
+                    {
+                        continue;
+                    }
+
+                    // One second of slack, so timer jitter never skips a full tick.
+                    if (DateTimeOffset.UtcNow + TimeSpan.FromSeconds(1) >= nextReconciliation)
+                    {
+                        nextReconciliation = DateTimeOffset.UtcNow + interval;
+                        _logSink.Log(AppLogLevel.Info, "Scheduled reconciliation started.");
+                        await RunReconciliationAsync();
+                    }
+                    else
+                    {
+                        await CheckTokenAsync();
+                    }
 
                     if (_eventSubStartFailed && !token.IsCancellationRequested)
                     {
@@ -546,6 +649,23 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }, token);
     }
 
+    private async Task CheckTokenAsync()
+    {
+        await _syncGate.WaitAsync();
+        try
+        {
+            await EnsureValidTokenAsync(force: true);
+        }
+        catch (Exception ex)
+        {
+            _logSink.Log(AppLogLevel.Warning, $"Token check failed: {NetworkFailure.Describe(ex)}");
+        }
+        finally
+        {
+            _syncGate.Release();
+        }
+    }
+
     private async Task UpdateNowAsync()
     {
         await RunReconciliationAsync();
@@ -553,7 +673,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task RunReconciliationAsync()
     {
-        if (_activeToken is null || string.IsNullOrWhiteSpace(_broadcasterId))
+        if (_tokenRejected || _activeToken is null || string.IsNullOrWhiteSpace(_broadcasterId))
         {
             _logSink.Log(AppLogLevel.Warning, "Twitch is not connected, so reconciliation cannot run.");
             return;
@@ -570,19 +690,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         try
         {
-            if (!await EnsureValidTokenAsync())
-            {
-                return;
-            }
-
-            var subscribers = await _subscriberClient.GetActiveSubscribersAsync(
-                TwitchClientId,
-                string.Empty,
-                _activeToken!.AccessToken,
-                _broadcasterId!);
-
-            _activeSubscribers = subscribers.ToList();
-            await SyncActiveSubscribersAsync(_activeSubscribers);
+            await ReconcileAsync();
         }
         catch (Exception ex)
         {
@@ -595,16 +703,55 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    // Must be called while holding _syncGate.
+    private async Task ReconcileAsync()
+    {
+        if (!await EnsureValidTokenAsync(force: false))
+        {
+            return;
+        }
+
+        IReadOnlyList<ActiveSubscriber> subscribers;
+        try
+        {
+            subscribers = await FetchSubscribersAsync();
+        }
+        catch (Exception ex) when (
+            !_skipTokenValidation && (ex is BadScopeException or TokenExpiredException))
+        {
+            // Twitch answered 401 although the last validation succeeded: the token
+            // was revoked in the meantime. Validate or refresh it and try once more.
+            if (!await EnsureValidTokenAsync(force: true))
+            {
+                return;
+            }
+
+            subscribers = await FetchSubscribersAsync();
+        }
+
+        _activeSubscribers = subscribers.ToList();
+        _subscriberListLoaded = true;
+        await SyncActiveSubscribersAsync(_activeSubscribers);
+    }
+
+    private Task<IReadOnlyList<ActiveSubscriber>> FetchSubscribersAsync()
+        => _subscriberClient.GetActiveSubscribersAsync(
+            TwitchClientId,
+            string.Empty,
+            _activeToken!.AccessToken,
+            _broadcasterId!);
+
     /// <summary>
     /// Validates the access token at most once per <see cref="TokenValidationInterval"/>
+    /// (always with <paramref name="force"/>)
     /// and refreshes it when it has expired. Access tokens only live a few hours,
     /// so without this a long-running session stopped working after expiry.
     /// Must be called while holding <see cref="_syncGate"/>.
     /// </summary>
-    private async Task<bool> EnsureValidTokenAsync()
+    private async Task<bool> EnsureValidTokenAsync(bool force)
     {
         var token = _activeToken;
-        if (token is null)
+        if (token is null || _tokenRejected)
         {
             return false;
         }
@@ -615,7 +762,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         var now = DateTimeOffset.UtcNow;
-        if (!token.IsExpired(now) && now - _lastTokenValidationUtc < TokenValidationInterval)
+        if (!force && !token.IsExpired(now) && now - _lastTokenValidationUtc < TokenValidationInterval)
         {
             return true;
         }
@@ -642,14 +789,21 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 _activeToken = refreshed;
                 _lastTokenValidationUtc = now;
-                await _tokenStore.SaveAsync(refreshed);
-                _eventSubService?.UpdateAccessToken(refreshed.AccessToken);
+                await SaveTokenAsync(refreshed);
                 _logSink.Log(AppLogLevel.Info, "Twitch access token refreshed.");
                 return true;
             }
         }
 
+        _tokenRejected = true;
         SetStatus(TwitchConnectionStatus.TokenInvalid, "Token invalid");
+
+        // Without a token EventSub would only reconnect and fail in a loop.
+        if (_eventSubService is { } eventSub)
+        {
+            _ = eventSub.StopAsync();
+        }
+
         _logSink.Log(
             AppLogLevel.Error,
             "The Twitch token is no longer valid and could not be refreshed. Click Connect Twitch to authorize again.");
@@ -658,23 +812,52 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task RunFileSyncAsync(Action applyChange)
     {
+        // A gift bomb raises one event per recipient. Whoever gets the gate first
+        // applies everything queued so far, so a burst needs only a few syncs.
+        _pendingChanges.Enqueue(applyChange);
         await _syncGate.WaitAsync();
         IsBusy = true;
 
         try
         {
-            applyChange();
+            if (_pendingChanges.IsEmpty)
+            {
+                return;
+            }
 
             if (string.IsNullOrWhiteSpace(AllPhotosPath) || string.IsNullOrWhiteSpace(ActivePhotosPath))
             {
                 _logSink.Log(AppLogLevel.Error, "Both AllPhotos and ActivePhotos folders must be selected.");
+                _pendingChanges.Clear();
                 return;
+            }
+
+            if (!_subscriberListLoaded)
+            {
+                await ReconcileAsync();
+                if (!_subscriberListLoaded)
+                {
+                    // The next successful reconciliation fetches the full list.
+                    _pendingChanges.Clear();
+                    return;
+                }
+            }
+
+            while (_pendingChanges.TryDequeue(out var change))
+            {
+                change();
             }
 
             await SyncActiveSubscribersAsync(_activeSubscribers);
         }
         catch (Exception ex)
         {
+            if (!_subscriberListLoaded)
+            {
+                // The next successful reconciliation fetches the full list.
+                _pendingChanges.Clear();
+            }
+
             _logSink.Log(AppLogLevel.Error, $"File sync failed: {NetworkFailure.Describe(ex)}");
         }
         finally
