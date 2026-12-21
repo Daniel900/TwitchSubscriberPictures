@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using System.Windows;
+using TwitchSubscriberPictures.Core.Abstractions;
 using TwitchSubscriberPictures.Core.Models;
 using TwitchSubscriberPictures.Core.Storage;
 using TwitchSubscriberPictures.Core.Services;
@@ -73,6 +74,25 @@ public partial class App : Application
         _trayIcon.SetStatus(_viewModel.ConnectionState);
 
         _mainWindow.Show();
+
+        try
+        {
+            await InitializeViewModelAsync(isMockMode, mockAccessToken, mockBroadcasterId);
+        }
+        catch (Exception ex)
+        {
+            // OnStartup is async void: an unhandled exception here would crash the
+            // process. Report it in the in-app log instead, like every other error.
+            logSink.Log(AppLogLevel.Error, $"Startup failed: {ex.Message}");
+        }
+    }
+
+    private async Task InitializeViewModelAsync(bool isMockMode, string? mockAccessToken, string? mockBroadcasterId)
+    {
+        if (_viewModel is null)
+        {
+            return;
+        }
 
         if (isMockMode)
         {

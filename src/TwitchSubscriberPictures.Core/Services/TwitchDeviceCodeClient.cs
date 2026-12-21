@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -140,6 +141,16 @@ public sealed class TwitchDeviceCodeClient : ITwitchDeviceCodeClient, IDisposabl
             cancellationToken).ConfigureAwait(false);
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+        // null means "Twitch rejected the refresh token". An outage or rate limit
+        // says nothing about the token, so it must not look like a rejection.
+        if ((int)response.StatusCode >= 500 || response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw new HttpRequestException(
+                $"Twitch token refresh failed ({(int)response.StatusCode}).",
+                null,
+                response.StatusCode);
+        }
 
         if (!response.IsSuccessStatusCode)
         {

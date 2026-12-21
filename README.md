@@ -14,6 +14,7 @@ client), `Hardcodet.NotifyIcon.Wpf`, and xUnit.
 - Twitch Helix subscriber sync on startup, manual "Update now", and EventSub.
 - Configurable polling fallback (minimum 10 minutes, default 15).
 - Encrypted Twitch token storage with Windows DPAPI.
+- Reconnects by itself when the app starts without a network connection.
 - In-app status and error log instead of message boxes or popups.
 - Close prompt with Minimize to tray / Close application / Cancel.
 - Tray icon that reflects connection status; left-click restores the window,

@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
@@ -25,6 +27,12 @@ public static class NetworkFailure
 
         // Twitch's edge occasionally answers with these before a request succeeds.
         if (exception is BadGatewayException or GatewayTimeoutException or InternalServerErrorException)
+        {
+            return true;
+        }
+
+        if (exception is HttpRequestException { StatusCode: { } statusCode } &&
+            ((int)statusCode >= 500 || statusCode == HttpStatusCode.TooManyRequests))
         {
             return true;
         }

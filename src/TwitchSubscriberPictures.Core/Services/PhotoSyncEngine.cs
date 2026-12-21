@@ -24,6 +24,8 @@ public sealed class PhotoSyncEngine
         string activePhotosPath,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(activeSubscribers);
+
         if (string.IsNullOrWhiteSpace(allPhotosPath))
         {
             throw new ArgumentException("AllPhotos path is required.", nameof(allPhotosPath));
@@ -34,7 +36,19 @@ public sealed class PhotoSyncEngine
             throw new ArgumentException("ActivePhotos path is required.", nameof(activePhotosPath));
         }
 
-        return await Task.Run(() => ReconcileCore(activeSubscribers, allPhotosPath, activePhotosPath), cancellationToken)
+        // Stale-photo cleanup deletes every unmatched file in ActivePhotos. If both
+        // settings point at the same folder that would delete master photos, so
+        // refuse to run instead of touching any file.
+        if (IsSameDirectory(allPhotosPath, activePhotosPath))
+        {
+            throw new InvalidOperationException(
+                "AllPhotos and ActivePhotos must be different folders. " +
+                "Photo sync was skipped so that no master photo is deleted.");
+        }
+
+        var snapshot = activeSubscribers.ToArray();
+
+        return await Task.Run(() => ReconcileCore(snapshot, allPhotosPath, activePhotosPath), cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -47,7 +61,8 @@ public sealed class PhotoSyncEngine
         var errors = new List<string>();
         var activeFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (!Directory.Exists(allPhotosPath))
+        var allPhotosAvailable = Directory.Exists(allPhotosPath);
+        if (!allPhotosAvailable)
         {
             _logger.Log(AppLogLevel.Warning, $"AllPhotos folder does not exist: {allPhotosPath}");
         }
@@ -82,7 +97,7 @@ public sealed class PhotoSyncEngine
 
                 activeFileNames.Add(Path.GetFileNameWithoutExtension(source));
                 var destination = Path.Combine(activePhotosPath, Path.GetFileName(source));
-                File.Copy(source, destination, overwrite: true);
+                CopyPhoto(source, destination);
                 statuses.Add(new SubscriberPhotoStatus(
                     subscriber.UserLogin,
                     subscriber.UserName,
@@ -93,6 +108,11 @@ public sealed class PhotoSyncEngine
                 var message = $"Could not sync photo for {subscriber.UserLogin}: {ex.Message}";
                 _logger.Log(AppLogLevel.Error, message);
                 errors.Add(message);
+
+                // The subscriber is still active, so a failed lookup or copy must
+                // not make the cleanup remove the photo that is already there.
+                activeFileNames.Add(subscriber.UserLogin);
+                activeFileNames.Add(subscriber.UserName);
                 statuses.Add(new SubscriberPhotoStatus(
                     subscriber.UserLogin,
                     subscriber.UserName,
@@ -100,8 +120,27 @@ public sealed class PhotoSyncEngine
             }
         }
 
-        RemoveStaleActivePhotos(activePhotosPath, activeFileNames, errors);
+        // With AllPhotos unreachable (for example a disconnected drive) every photo
+        // looks missing. Keep the current ActivePhotos instead of emptying it.
+        if (allPhotosAvailable)
+        {
+            RemoveStaleActivePhotos(activePhotosPath, activeFileNames, errors);
+        }
+
         return new ReconciliationResult(statuses, errors);
+    }
+
+    // File.Copy also copies attributes. A hidden copy would be skipped by the
+    // cleanup forever and a read-only one could not be replaced or deleted.
+    private static void CopyPhoto(string source, string destination)
+    {
+        if (File.Exists(destination))
+        {
+            File.SetAttributes(destination, FileAttributes.Normal);
+        }
+
+        File.Copy(source, destination, overwrite: true);
+        File.SetAttributes(destination, FileAttributes.Normal);
     }
 
     private string? FindSourcePhoto(string allPhotosPath, string login, string displayName)
@@ -135,8 +174,15 @@ public sealed class PhotoSyncEngine
             return null;
         }
 
+        // The search pattern alone is too loose: "bob.*" also matches
+        // "bob.old.png", and on Windows legacy 8.3 short names can match as well.
+        // Only accept files whose name without extension is exactly the name.
         var matches = Directory
             .EnumerateFiles(allPhotosPath, name + ".*", SearchOption.TopDirectoryOnly)
+            .Where(path => string.Equals(
+                Path.GetFileNameWithoutExtension(path),
+                name,
+                StringComparison.OrdinalIgnoreCase))
             .OrderBy(Path.GetExtension, StringComparer.OrdinalIgnoreCase)
             .ThenBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -159,7 +205,47 @@ public sealed class PhotoSyncEngine
     private static bool IsSafeFileName(string name)
     {
         return name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+               name.IndexOfAny(WildcardChars) < 0 &&
                name is not "." and not "..";
+    }
+
+    private static readonly char[] WildcardChars = { '*', '?' };
+
+    public static bool IsSameDirectory(string first, string second)
+    {
+        if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second))
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedFirst = Path.TrimEndingDirectorySeparator(Path.GetFullPath(first.Trim()));
+            var normalizedSecond = Path.TrimEndingDirectorySeparator(Path.GetFullPath(second.Trim()));
+            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return string.Equals(normalizedFirst, normalizedSecond, comparison);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    // Explorer and other tools drop files such as desktop.ini or Thumbs.db into
+    // folders. They are not subscriber photos, so cleanup leaves them alone.
+    private static bool IsHiddenOrSystem(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            return (attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private void RemoveStaleActivePhotos(
@@ -175,7 +261,7 @@ public sealed class PhotoSyncEngine
         foreach (var file in Directory.EnumerateFiles(activePhotosPath, "*", SearchOption.TopDirectoryOnly))
         {
             var login = Path.GetFileNameWithoutExtension(file);
-            if (string.IsNullOrWhiteSpace(login) || activeFileNames.Contains(login))
+            if (string.IsNullOrWhiteSpace(login) || activeFileNames.Contains(login) || IsHiddenOrSystem(file))
             {
                 continue;
             }
